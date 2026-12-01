@@ -30,6 +30,8 @@ Both sections describe the same work; **judge them together**. If the same piece
 - Content for directory-change tasks: `auto-recorded from directory change: <dir> (<date>)`.
 - A directory line marked "batch" or with a huge file count (dozens/hundreds of similar files): almost certainly program output — do not record.
 - `[human]` changes to documents / code / data / manuscripts: prefer recording them, but **merge similar changes into one task** (e.g. "edit chapter 3", not one task per file).
+- **Distinguish `[new]` from "edited an existing file" (2026-12-01)**: files tagged `[new]` take "create / write" verbs; **existing files with only an mtime change (no `[new]` tag) take "edit / revise / review" verbs — never "create"**. If a directory has both, **split them into two tasks** instead of one "create …" task.
+- **Review-markup edits get their own task (2026-12-01)**: edits to a review copy with a comments/annotation column (in a review folder, or filename containing "review", "section", "outline" etc.) that is **not new that day** → title `🔬 Review/edit <short name>` (several items from the same time window may be merged as `🔬 Review/edit A/B/C`), **not merged with "create / new version" tasks in the same directory**; split by the ≥2-hour gap rule in step 5. Newly dated versions tagged `[new]` still count as "create / new version".
 - Content for file-change tasks: `auto-recorded from file change: <dir or filename> (<date>)`.
 - If there is **no session evidence but clear human file changes**, still record them. **Do not** output `NO_WORK`.
 
@@ -39,7 +41,7 @@ Both sections describe the same work; **judge them together**. If the same piece
    - Rule: **different deliverable = different task** (different file / section / script / conclusion).
    - The same piece of work across several sessions, or appearing in both session and file evidence → merge into one.
    - Scattered `continue` / `ok` / `A` / pure-image messages do not become tasks; attach them to the work they belong to.
-   - Group file evidence by "same directory / same theme" into one item, then dedupe against session evidence.
+   - Group file evidence by "same directory / same theme" into one item, then dedupe against session evidence. **Exception: within a directory, "newly created" and "edited existing" must be separate tasks (create vs review/edit); review-markup edits always get their own task** (see "How to use file-change evidence").
 2. **Deduplicate**: call `{{LIST_COMPLETED}}` (startDate = 00:00 that day, endDate = 23:59 that day, timezone `{{TIMEZONE}}`) to get today's existing task titles. If an existing task already covers the same piece of work, **skip it**.
 
    ⚠️ **Exception: the same work continued later.** An existing task only covers its time window up to the moment it was created. If the evidence shows **later timestamps** for the same work (same file/directory changed again, or the session kept working on it after the task ended), **do not simply skip** — add it to a "to extend" list for step 3.5. The reverse also applies: if evidence shows the work actually started **earlier**, extend backwards as well.
