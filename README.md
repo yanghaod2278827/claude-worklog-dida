@@ -25,13 +25,13 @@ Unlike transcript-only loggers, this project also scans **file modification/crea
 
 1. `daily_worklog.ps1` (hourly scheduled task) extracts today's user messages from Claude Code transcripts.
 2. `fs_evidence.py` scans file timestamps across configured roots (~1.4M files / ~70 s full scan, then adapts to hot directories).
-3. One `claude -p` call reads `worklog_prompt.md` plus the evidence file and writes:
+3. One `claude -p` call reads the selected `worklog_prompt.<lang>.md` (chosen by `prompt_lang`) plus the evidence file and writes:
    - new **completed** tasks with real start/end times,
    - reverse-filled tasks from handwritten diary lines,
    - a `## 滴答清单` block in the day's Obsidian note.
 4. `weekly_summary.ps1` compresses the week's diary blocks into a seven-section summary; all numbers are computed by `weekly_extract.py`, not by the model.
 
-The design rule: **the orchestrator does no judging; one `claude -p` call does all of it, guided by `worklog_prompt.md`.** Change the rules, not the code.
+The design rule: **the orchestrator does no judging; one `claude -p` call does all of it, guided by the selected `worklog_prompt.<lang>.md`.** Change the rules, not the code.
 
 ## Requirements
 
