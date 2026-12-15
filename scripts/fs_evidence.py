@@ -26,10 +26,7 @@
 退出码: 0=有候选; 3=无候选; 1=出错
 """
 import sys, io, os, json, re, hashlib, time, argparse, datetime
-from collections import defaultdict
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import wl_config
+from collections import defaultdict, Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wl_config
@@ -98,7 +95,7 @@ AUTO_MARKERS = (
     '\\wps cloud', '\\wpsdrive', 'wps云盘', 'wps企业云盘',
     # 自动下载项目的工作目录（下载过程中的临时落点）；档案成品目录不标自动
     '\\xins原图视频下载\\',
-    # 注意：不要把整个 D:\Multimedia\image\ 标成自动——用户会手工整理图片，
+    # 注意：不要把整个媒体归档目录（如 D:\Media\image\）标成自动——用户会手工整理图片，
     # 之前这样标导致「整理图片」整段被当自动跳过（2026-10-30 实测）。
 )
 
@@ -124,8 +121,10 @@ AUTO_NAME_RE = (
 
 BATCH_N = 30
 BATCH_SECS = 900
+BATCH_SECOND_N = 20   # 全局：同一秒内出现 ≥N 个候选 = 程序批量写入（git checkout / 解包 / rsync），跨目录也要认
 HOT_DEPTH = 3
 MAX_GROUPS = 60
+MAX_TAIL_DIRS = 150   # 被 MAX_GROUPS 截掉的人为目录，最多再压缩列出这么多行（每组 1 行）
 MAX_FILES = 6
 MAX_DETAIL = 20000
 BOOTSTRAP_DAYS = 7
@@ -203,6 +202,16 @@ def collect(dirs, start, end, max_secs):
     for base in dirs:
         if not os.path.isdir(base):
             continue
+        # 扫描基点自身的 mtime：iter_files 不会 yield base 本身。
+        # 同一卷内「重命名目录」既不改其内部文件时间，也不改被改名目录自己的 mtime，
+        # 但会改它的父目录 mtime（如 D:\ 根目录）——不补这一条，顶层目录整理在证据里完全隐形
+        # （2026-12-15 D 盘 16 个顶层目录规范化实测）。
+        try:
+            bst = os.stat(base)
+            if start <= bst.st_mtime < end:
+                dirhits.append((base, bst.st_mtime))
+        except OSError:
+            pass
         for kind, p, st in iter_files(base):
             if max_secs and time.time() - t0 > max_secs:
                 partial = True
@@ -234,6 +243,14 @@ def classify(cands):
     by_dir = defaultdict(list)
     for c in cands:
         by_dir[os.path.dirname(c['p'])].append(c)
+
+    # 全局同秒批处理（2026-11-20）：git checkout / 解包 / rsync 会把几百个文件写成同一秒，
+    # 但它们分散在几十上百个目录里，每个目录只有 1~5 个 → 目录级「批量」判定全部漏网，
+    # 结果这些文件被标成 [人为]，还会挤占「未展开的人为目录」的篇幅（实测一次 checkout 独占 150 行）。
+    sec_count = defaultdict(int)
+    for c in cands:
+        sec_count[int(c['mt'])] += 1
+    burst_secs = {s for s, n in sec_count.items() if n >= BATCH_SECOND_N}
 
     for d, lst in by_dir.items():
         # office lock files: ~$name.docx means name.docx is being edited by a human
@@ -270,11 +287,12 @@ def classify(cands):
             # browser/automation persistent profiles: any dir segment ending with _profile
             if any(seg.endswith('_profile') for seg in low.split(os.sep)):
                 reasons.append('浏览器配置')
-            if is_batch:
+            burst = int(c['mt']) in burst_secs
+            if is_batch or burst:
                 reasons.append('批量')
             c['tag'] = 'auto' if reasons else 'human'
             c['reason'] = '+'.join(reasons)
-            c['batch'] = is_batch
+            c['batch'] = is_batch or burst
     return by_dir
 
 
@@ -286,7 +304,12 @@ def hot_key(path):
         if path.lower().startswith(rl):
             rest = path[len(r):]
             parts = [x for x in rest.split(os.sep) if x]
-            return os.path.join(r, *parts[:HOT_DEPTH])
+            k = os.path.join(r, *parts[:HOT_DEPTH])
+            # 文件直接放在顶层（路径深度 < HOT_DEPTH）时，parts[:3] 会把文件名当目录名，
+            # 往 hot 里写进一个文件路径，下一轮 prune 又删掉（2026-12-15 实测 dead_hot 误报）→ 回退到所在目录
+            if not os.path.isdir(k):
+                k = os.path.dirname(path)
+            return k
     return os.path.dirname(path)
 
 
@@ -308,6 +331,18 @@ def save_state(path, st):
 
 def fmt_time(ts):
     return datetime.datetime.fromtimestamp(ts).strftime('%H:%M:%S')
+
+
+def disp_ts(c):
+    """证据行该显示的时刻。
+
+    ⚠️ 2026-11-29 修：`kind='new'`（靠创建时间入选）的文件，mtime 可能是几天前——
+    手机拷进电脑的视频保留拍摄时间，实测 8 个 MOV 的 mtime 是 11-28 21:52、创建时间才是
+    11-29 13:15。原来一律按 mtime 显示，会把「昨天 21:52」渲染成裸的「21:52」，
+    agent 当成今天甚至未来（还撞上「结束时间不得晚于 FallbackTime」）。
+    new 类改用创建时刻（按定义它落当天窗口内）；mtime 类仍用 mtime。
+    """
+    return c['bt'] if c['kind'] == 'new' else c['mt']
 
 
 def build_section(cands, dirhits, by_dir, scanned, secs, mode, partial, date, detail_path):
@@ -334,22 +369,61 @@ def build_section(cands, dirhits, by_dir, scanned, secs, mode, partial, date, de
     lines.append("# 标注: [人为]=通常由人操作产生; [疑似自动]=缓存/日志/程序生成/批量; [新建]=当天创建")
     lines.append("# 明细: " + detail_path)
 
+    # 同秒跨目录批量提示（2026-12-15 加）：BATCH_SECOND_N 规则会把脚本批量改文件
+    # （如全盘路径引用更新 1772 个文件）逐行标成 [疑似自动] 批量，agent 容易整段漏掉。
+    # 这里把同一秒/相邻几秒的批量汇成一行规模摘要，供结合会话判断是否「用户主导的整理工作」。
+    sec_map = defaultdict(list)
+    for c in cands:
+        sec_map[int(c['mt'])].append(c)
+    burst_secs = sorted(s for s, lst in sec_map.items() if len(lst) >= BATCH_SECOND_N)
+    bursts = []
+    if burst_secs:
+        cur = [burst_secs[0]]
+        for s in burst_secs[1:]:
+            if s - cur[-1] <= 5:
+                cur.append(s)
+            else:
+                bursts.append(cur)
+                cur = [s]
+        bursts.append(cur)
+    burst_info = []
+    for secs_ in bursts:
+        items = [c for s in secs_ for c in sec_map[s]]
+        bdirs = {os.path.dirname(c['p']) for c in items}
+        exts = Counter(os.path.splitext(os.path.basename(c['p']))[1].lower() or '(无扩展名)' for c in items)
+        names = Counter(os.path.basename(c['p']) for c in items).most_common(3)
+        burst_info.append((len(items), secs_, bdirs, exts, names))
+    burst_info.sort(key=lambda x: -x[0])
+    if burst_info:
+        lines.append("## 批量写入提示（同一秒跨多个目录集中写入；默认是程序批处理，但用户主导的批量整理也长这样）")
+        lines.append("# 若会话/日记里用户明确指示了批量整理（规范化目录/批量改名/迁移/更新路径引用），这是该整理工作的规模证据，应单独记一条整理任务；否则视为程序噪声")
+        for n, secs_, bdirs, exts, names in burst_info[:5]:
+            t0, t1 = fmt_time(min(secs_)), fmt_time(max(secs_))
+            ext_s = ' '.join(f"{e}×{k}" for e, k in exts.most_common(4))
+            ex_s = '、'.join(f"{k}({v})" if v > 1 else k for k, v in names)
+            span = t0 if t0 == t1 else f"{t0}~{t1}"
+            lines.append(f"   [批量] {span} {n} 个文件 / {len(bdirs)} 个目录 | 扩展名: {ext_s} | 常见文件名: {ex_s}")
+
     shown = 0
     omitted_dirs = 0
     omitted_files = 0
+    omitted_human = []          # 被 MAX_GROUPS 截掉的人为目录：每组至少列 1 行，否则「只手改了一个文件」的目录会整组消失（2026-11-20 实测：账单.xlsx 排在 89 名，前 60 组之外，agent 完全看不到）
     for d, lst, h, a, is_batch in groups:
         if shown >= MAX_GROUPS:
             omitted_dirs += 1
             omitted_files += len(lst)
+            if h:
+                newest = max(h, key=lambda x: x['mt'])
+                omitted_human.append((newest['mt'], newest, d, len(h)))
             continue
         shown += 1
         dshort = d if len(d) <= 110 else d[:52] + '...' + d[-55:]
         if h:
             lines.append(f"### [人为 {len(h)}] {dshort}")
-            for c in sorted(h, key=lambda x: -x['mt'])[:MAX_FILES]:
+            for c in sorted(h, key=lambda x: -disp_ts(x))[:MAX_FILES]:
                 new = '[新建]' if c['kind'] == 'new' else ''
                 note = f"  ({c['reason']})" if c['reason'] else ''
-                lines.append(f"   [人为]{new} {fmt_time(c['mt'])} {os.path.basename(c['p'])}{note}")
+                lines.append(f"   [人为]{new} {fmt_time(disp_ts(c))} {os.path.basename(c['p'])}{note}")
             if len(h) > MAX_FILES:
                 lines.append(f"   ... 另有 {len(h) - MAX_FILES} 个同类文件")
         if a:
@@ -361,14 +435,24 @@ def build_section(cands, dirhits, by_dir, scanned, secs, mode, partial, date, de
                 lines.append(f"   [疑似自动] {fmt_time(lo)}~{fmt_time(hi)} 批量 {len(a)} 个（示例: {ex}）")
             else:
                 lines.append(f"### [疑似自动 {len(a)}] {dshort}")
-                for c in sorted(a, key=lambda x: -x['mt'])[:min(2, MAX_FILES)]:
+                for c in sorted(a, key=lambda x: -disp_ts(x))[:min(2, MAX_FILES)]:
                     new = '[新建]' if c['kind'] == 'new' else ''
                     note = f"  ({c['reason']})" if c['reason'] else ''
-                    lines.append(f"   [疑似自动]{new} {fmt_time(c['mt'])} {os.path.basename(c['p'])}{note}")
+                    lines.append(f"   [疑似自动]{new} {fmt_time(disp_ts(c))} {os.path.basename(c['p'])}{note}")
                 if len(a) > 2:
                     lines.append(f"   ... 另有 {len(a) - 2} 个")
     if omitted_dirs:
-        lines.append(f"# 另有 {omitted_dirs} 个目录 / {omitted_files} 个文件未列出（见明细 JSON）")
+        lines.append(f"# 另有 {omitted_dirs} 个目录 / {omitted_files} 个文件未展开（见明细 JSON）")
+    if omitted_human:
+        omitted_human.sort(key=lambda x: -x[0])
+        lines.append("")
+        lines.append(f"## 未展开的人为目录（共 {len(omitted_human)} 组；每行 = 该目录最近 1 个人为文件，按时间倒序）")
+        for mt, c, d, n in omitted_human[:MAX_TAIL_DIRS]:
+            extra = f"（该目录另有 {n - 1} 个人为文件）" if n > 1 else ''
+            new = '[新建]' if c['kind'] == 'new' else ''
+            lines.append(f"   [人为]{new} {fmt_time(disp_ts(c))} {c['p']}{extra}")
+        if len(omitted_human) > MAX_TAIL_DIRS:
+            lines.append(f"   ... 另有 {len(omitted_human) - MAX_TAIL_DIRS} 个人为目录未展开（见明细 JSON）")
 
     # directory-level changes: entries added/removed/renamed, no file timestamps changed directly.
     # this is the only trace of a pure move/rename (same-volume moves keep mtime AND birthtime).
@@ -478,6 +562,17 @@ def main():
 
     t_all = time.time()
     cands, dirhits, scanned, secs, partial = collect(dirs, start, end, args.max_secs)
+    # 每轮都 stat 各扫描根（C:\、D:\）自身：adaptive 模式不扫根目录，但根目录 mtime
+    # 变化 = 顶层条目有增删/改名（顶层目录整理、根散件变化），是最便宜的全盘结构信号。
+    for r in roots:
+        try:
+            rst = os.stat(r)
+            if start <= rst.st_mtime < end:
+                dirhits.append((r, rst.st_mtime))
+        except OSError:
+            pass
+    # 去重（full 模式根目录已由 collect 的 base 分支加过）
+    dirhits = list({os.path.normcase(d): (d, mt) for d, mt in dirhits}.values())
     by_dir = classify(cands)
 
     sig_items = [f"{c['p']}|{int(c['mt'])}|{int(c['bt'])}" for c in sorted(cands, key=lambda x: x['p'])]
@@ -503,6 +598,18 @@ def main():
             ent['last'] = today
     # prune
     cutoff = (day - datetime.timedelta(days=HOT_STALE_DAYS)).strftime('%Y-%m-%d')
+    # ⚠️ 目录重命名/迁移后 hot 里的旧路径 isdir=False，原来会被静默删掉（2026-12-15 实测：
+    # 项目目录改名后，多个 hot 与手工钉住的条目被清空，adaptive 模式下要等周全盘才重新可见）。
+    # 现在把失效项记进 st['dead_hot'] 并在摘要行打 dead_hot=N，提示把新路径重新钉进 hot。
+    dead_hot = [h for h in hot if not os.path.isdir(h['p'])]
+    if dead_hot:
+        dh = st.setdefault('dead_hot', [])
+        for h in dead_hot:
+            dh[:] = [x for x in dh if x.get('p') != h['p']]
+            dh.append({'p': h['p'], 'score': h.get('score'), 'last': h.get('last'), 'died': today})
+        st['dead_hot'] = dh[-50:]
+    dead_n = len(dead_hot)
+    dead_pinned = sum(1 for h in dead_hot if int(h.get('score') or 0) >= 2)
     hot = [h for h in hot if os.path.isdir(h['p']) and not (h.get('score', 0) < 2 and h.get('last', '') < cutoff)]
     hot.sort(key=lambda h: (-int(h.get('score') or 0), h.get('last') or ''))
     st['hot'] = hot[:HOT_MAX]
@@ -512,9 +619,10 @@ def main():
     st['last_run'] = datetime.datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
     if not args.no_state:
         save_state(args.state, st)
+    dead_note = f" dead_hot={dead_n}(pinned={dead_pinned})" if dead_n else ''
 
     if not cands and not dirhits:
-        print(f"NO_CANDIDATES {date} mode={mode} scanned={scanned} secs={secs:.1f} sig=empty")
+        print(f"NO_CANDIDATES {date} mode={mode} scanned={scanned} secs={secs:.1f} sig=empty{dead_note}")
         return 3
 
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -537,7 +645,7 @@ def main():
 
     human_n = sum(1 for c in cands if c['tag'] == 'human')
     print(f"OK {date} mode={mode} scanned={scanned} files={len(cands)} human={human_n} "
-          f"auto={len(cands) - human_n} secs={time.time() - t_all:.1f} sig={sig}")
+          f"auto={len(cands) - human_n} secs={time.time() - t_all:.1f} sig={sig}{dead_note}")
     return 0
 
 
